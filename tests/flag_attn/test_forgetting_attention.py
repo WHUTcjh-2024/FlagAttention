@@ -233,6 +233,31 @@ def test_forgetting_attention_prefix_and_boundaries(case):
     assert torch.equal(starts, expected_starts)
 
 
+@pytest.mark.parametrize("threshold", [0.0, -1.0])
+@torch.inference_mode()
+@pytest.mark.skipif(not CUDA_SM90 or not TLE_AVAILABLE, reason="prefix preparation requires SM90/TLE")
+def test_forgetting_boundaries_with_threshold_ties_and_partial_kv_group(threshold):
+    from flag_attn.forgetting.parallel import exact, prepare_starts
+
+    m, n, bn, qm = 258, 4097, 64, 128
+    device = test_backend.device
+    gate = torch.full((1, n, 2), -1.0 / bn, dtype=torch.float32, device=device).transpose(1, 2)
+    gate[:, 1].zero_()
+    threshold_tensor = torch.tensor(threshold, dtype=torch.float32, device=device).expand(1, 2)
+    expected_prefix = torch.cumsum(gate, dim=-1, dtype=torch.float32)
+    query_positions = n - m + torch.arange(0, m, qm, device=device)
+    key_positions = torch.arange(bn - 1, n + bn - 1, bn, device=device).clamp_max(n - 1)
+    decay = expected_prefix[..., query_positions, None] - expected_prefix[..., None, key_positions]
+    expected_starts = (decay < threshold).sum(-1) * bn
+
+    prefix, fused_starts = exact(gate, threshold_tensor, m, bn, qm)
+    separate_starts = prepare_starts(expected_prefix, threshold_tensor, m, n, 2, bn, qm)
+
+    assert torch.equal(prefix, expected_prefix)
+    assert torch.equal(fused_starts, expected_starts)
+    assert torch.equal(separate_starts, expected_starts)
+
+
 def _reuse_case(dtype="bfloat16"):
     return dict(B=2, M=65, N=129, HQ=4, H=4, D=64, scale=0.125,
                 dtype=dtype, reference_kind="native", id="reuse")

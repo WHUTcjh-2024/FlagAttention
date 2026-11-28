@@ -130,6 +130,41 @@ def _get_cached_scalar_adaptive_threshold(
 
 # Exact prefix scan and ACP boundary kernels
 
+def _boundary_group_size(query_blocks, key_blocks):
+    # A single query block has no cross-query work to eliminate. Up to one
+    # Hopper warp of key blocks, a single parallel comparison is sufficient.
+    if query_blocks == 1 or key_blocks <= 32:
+        return 1
+    # Balance the number of groups and the number of blocks in each group.
+    key_bits = (key_blocks - 1).bit_length()
+    return 1 << ((key_bits + 1) // 2)
+
+
+@triton.jit
+def _count_pruned_key_blocks(anchors, ends, threshold, KEY_BLOCKS: tl.constexpr,
+                             GROUP_SIZE: tl.constexpr):
+    if GROUP_SIZE == 1:
+        blocks = tl.arange(0, ends.shape[0])
+        pruned = (blocks[None, :] < KEY_BLOCKS) & ((anchors[:, None] - ends[None, :]) < threshold)
+        return tl.sum(pruned.to(tl.int32), 1)
+
+    # With nonpositive log gates the pruned blocks form a prefix. Checking the
+    # last block in each full group leaves at most one group to search further.
+    groups = tl.arange(0, ends.shape[0] // GROUP_SIZE)
+    last_blocks = (groups + 1) * GROUP_SIZE - 1
+    group_ends = tl.gather(ends, last_blocks, axis=0)
+    pruned_groups = (last_blocks[None, :] < KEY_BLOCKS) & (
+        (anchors[:, None] - group_ends[None, :]) < threshold
+    )
+    first_block = tl.sum(pruned_groups.to(tl.int32), 1) * GROUP_SIZE
+
+    blocks = first_block[:, None] + tl.arange(0, GROUP_SIZE)[None, :]
+    indices = tl.minimum(blocks, KEY_BLOCKS - 1).reshape(anchors.shape[0] * GROUP_SIZE)
+    block_ends = tl.gather(ends, indices, axis=0).reshape(anchors.shape[0], GROUP_SIZE)
+    pruned = (blocks < KEY_BLOCKS) & ((anchors[:, None] - block_ends) < threshold)
+    return first_block + tl.sum(pruned.to(tl.int32), 1)
+
+
 @triton.jit
 def _add(a,b):
     return tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;",constraints="=f,f,f",
@@ -170,7 +205,7 @@ def _exact_prepare(X,L,S,THR, XB:tl.constexpr,XH:tl.constexpr,XT:tl.constexpr,
 def _h100_exact_prepare(X,L,S,THR, XB:tl.constexpr,XH:tl.constexpr,XT:tl.constexpr,
                    TB:tl.constexpr,TH:tl.constexpr,H:tl.constexpr,N:tl.constexpr,
                    C:tl.constexpr,LOGC:tl.constexpr,NQ:tl.constexpr,NK:tl.constexpr,M:tl.constexpr,
-                   BN:tl.constexpr,QM:tl.constexpr):
+                   BN:tl.constexpr,QM:tl.constexpr,GROUP_SIZE:tl.constexpr):
     h=tl.program_id(0)
     b=tl.program_id(1)
     i=tl.arange(0,C)
@@ -196,13 +231,12 @@ def _h100_exact_prepare(X,L,S,THR, XB:tl.constexpr,XH:tl.constexpr,XT:tl.constex
         anchor=tl.where(pos_q//C==chunk,av,anchor)
         ends=tl.where(pos_k//C==chunk,ev,ends)
     threshold=tl.load(THR+b*TB+h*TH)
-    old=(ki[None,:]<tl.cdiv(N,BN))&((anchor[:,None]-ends[None,:])<threshold)
-    starts=tl.sum(old.to(tl.int32),1)*BN
+    starts = _count_pruned_key_blocks(anchor, ends, threshold, tl.cdiv(N, BN), GROUP_SIZE) * BN
     tl.store(S+(b*H+h)*tl.cdiv(M,QM)+qi,starts,qi<tl.cdiv(M,QM))
 
 @triton.jit
 def _general_starts(P, T, S, M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,
-                    BN:tl.constexpr,QM:tl.constexpr,NK:tl.constexpr):
+                     BN:tl.constexpr,QM:tl.constexpr,NK:tl.constexpr,GROUP_SIZE:tl.constexpr):
     h,b,group=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     r=group*16+tl.arange(0,16)
     j=tl.arange(0,NK)
@@ -211,8 +245,7 @@ def _general_starts(P, T, S, M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,
     end=tl.minimum(j*BN+BN-1,N-1)
     e=tl.load(pp+end,j<tl.cdiv(N,BN),other=0)
     threshold=tl.load(T)
-    old=(j[None,:]<tl.cdiv(N,BN))&((a[:,None]-e[None,:])<threshold)
-    starts=tl.sum(old.to(tl.int32),1)*BN
+    starts = _count_pruned_key_blocks(a, e, threshold, tl.cdiv(N, BN), GROUP_SIZE) * BN
     tl.store(S+(b*H+h)*tl.cdiv(M,QM)+r,starts,r<tl.cdiv(M,QM))
 
 # Multi-query TMA + WGMMA attention
@@ -400,11 +433,13 @@ def exact(gate,threshold,m,bn,qm,anchor_mode=False,fast=True):
     lx=min(9,max(4,(9+ln-lr)//2))
     chunk=2*(1<<lx)
     prefix=torch.empty((b,h,n),device=gate.device,dtype=torch.float32)
-    starts=torch.empty((b,h,cdiv(m,qm)),device=gate.device,dtype=torch.int32)
+    query_blocks = cdiv(m, qm)
+    key_blocks = cdiv(n, bn)
+    starts=torch.empty((b,h,query_blocks),device=gate.device,dtype=torch.int32)
     args=(gate,prefix,starts,threshold,*gate.stride(),*threshold.stride(),
-          h,n,chunk,chunk.bit_length()-1,pow2(cdiv(m,qm)),pow2(cdiv(n,bn)))
+          h,n,chunk,chunk.bit_length()-1,pow2(query_blocks),pow2(key_blocks))
     if not anchor_mode:
-        args+= (m,bn,qm)
+        args += (m, bn, qm, _boundary_group_size(query_blocks, key_blocks))
     # Every pointer except gate is an aligned fresh allocation or validated scalar buffer.
     key=(gate.device.index,b,gate.data_ptr()%16,args[4:])
     (anchor if anchor_mode else general)(key,(h,b),args,dict(num_warps=4),fast)
@@ -412,8 +447,11 @@ def exact(gate,threshold,m,bn,qm,anchor_mode=False,fast=True):
 def starts(prefix,threshold,M,N,H,BN,QM,fast=True):
     B=prefix.shape[0]
     NQ=cdiv(M,QM)
+    key_blocks = cdiv(N, BN)
+    # A single Torch scan row may use CUB's independent tile accumulation.
+    group_size = _boundary_group_size(NQ, key_blocks) if B * H > 1 else 1
     out=torch.empty((B,H,NQ),device=prefix.device,dtype=torch.int32)
-    args=(prefix,threshold,out,M,N,H,BN,QM,pow2(cdiv(N,BN)))
+    args=(prefix,threshold,out,M,N,H,BN,QM,pow2(key_blocks),group_size)
     starts_launch((prefix.device.index,B,args[3:]),(H,B,cdiv(NQ,16)),args,dict(num_warps=4),fast)
     return out
 
