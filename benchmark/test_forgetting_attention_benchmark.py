@@ -21,7 +21,7 @@ except ModuleNotFoundError:  # Execution from the benchmark directory.
 
 from flag_attn.testing import backend as test_backend
 from test_forgetting_attention import (
-    DEFAULT_CASES, case_id, make_inputs,
+    CUDA_SM90, DEFAULT_CASES, TLE_AVAILABLE, case_id, make_inputs, optimized_entry,
     call_optimized, call_official, assert_bitwise,
 )
 
@@ -116,3 +116,31 @@ def test_forgetting_attention_benchmark(case, record_property):
         level="end_to_end",
         result=[metric_for(row)],
     )
+
+
+@pytest.mark.parametrize("n", [8192, 32768])
+@pytest.mark.parametrize("gates", ["full", "mixed", "short"])
+@pytest.mark.skipif(not CUDA_SM90 or not TLE_AVAILABLE, reason="ordered decode requires SM90/TLE")
+@torch.inference_mode()
+def test_ordered_decode_latency(n, gates, record_property):
+    inputs = make_inputs(dict(B=1, M=1, N=n, HQ=16, H=4, D=128, dtype="bfloat16"))
+    gate = inputs[-1]
+    gate.fill_(-1 if gates == "short" else 0)
+    if gates == "mixed":
+        gate[..., 1::2] = -1
+    entry = optimized_entry()
+    providers = {
+        "serial": lambda: entry(*inputs, adaptive_threshold=-10.0),
+        "ordered": lambda: entry(*inputs, adaptive_threshold=-10.0, ordered_decode=True),
+    }
+    assert_bitwise(providers["ordered"](), providers["serial"]())
+    samples = {name: [] for name in providers}
+    for order in (("serial", "ordered"), ("ordered", "serial")):
+        for name in order:
+            samples[name].extend(event_samples(providers[name], warmup=40, rep=200))
+    for name, values in samples.items():
+        p50 = statistics.median(values)
+        p95 = statistics.quantiles(values, n=20)[-1]
+        print(f"N={n} gates={gates} {name}: P50={p50:.6f} ms, P95={p95:.6f} ms")
+        record_property(f"{name}_p50_ms", p50)
+        record_property(f"{name}_p95_ms", p95)

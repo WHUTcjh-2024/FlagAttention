@@ -335,16 +335,36 @@ if TLE_AVAILABLE:
     def _tle_decode_kernel(QDESC,KDESC,VDESC,PREFIX,STARTS,O,sm_scale,
                            M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,HK:tl.constexpr,D:tl.constexpr,
                            BN:tl.constexpr,SLOTS:tl.constexpr):
+        _decode_tiles(QDESC, KDESC, VDESC, PREFIX, STARTS, O, O, O, sm_scale,
+                      N, H, HK, D, BN, SLOTS, 0, 1, 1)
+
+    @triton.jit
+    def _decode_tiles(QDESC, KDESC, VDESC, PREFIX, STARTS, O, MAXIMA, TERMS, sm_scale,
+                      N: tl.constexpr, H: tl.constexpr, HK: tl.constexpr, D: tl.constexpr,
+                      BN: tl.constexpr, SLOTS: tl.constexpr, PHASE: tl.constexpr,
+                      SPLITS: tl.constexpr, SPLIT_PAD: tl.constexpr):
+        # Phase 0 is the serial reference. In parallel mode, phase 1 finds
+        # segment maxima and phase 2 emits each tile's ordered softmax terms.
         dtype=O.dtype.element_ty
         h,b=tl.program_id(0),tl.program_id(1)
         hk=h//(H//HK)
+        row = b * H + h
+        first = tl.load(STARTS + row)
+        hi = N
+        lo = first
+        if PHASE != 0:
+            split = tl.program_id(2)
+            span = tl.cdiv(tl.cdiv(N - first, BN), SPLITS) * BN
+            lo = first + split * span
+            hi = tl.minimum(lo + span, N)
         ks=tle.gpu.alloc([SLOTS,BN,D],dtype)
         vs=tle.gpu.alloc([SLOTS,BN,D],dtype)
         kb=tle.gpu.alloc_barriers(SLOTS,expect_bytes=BN*D*2)
         vb=tle.gpu.alloc_barriers(SLOTS,expect_bytes=BN*D*2)
-        lo=tl.load(STARTS+b*H+h)
-        tle.gpu.copy(KDESC,ks.slot(0),[BN,D],[b*N+lo,hk*D],barrier=kb[0])
-        tle.gpu.copy(VDESC,vs.slot(0),[BN,D],[b*N+lo,hk*D],barrier=vb[0])
+        if PHASE == 0 or lo < hi:
+            tle.gpu.copy(KDESC,ks.slot(0),[BN,D],[b*N+lo,hk*D],barrier=kb[0])
+            if PHASE != 1:
+                tle.gpu.copy(VDESC,vs.slot(0),[BN,D],[b*N+lo,hk*D],barrier=vb[0])
         # Distinct range expression prevents TLE hint conflicts when BN == D.
         rn_pair=tl.reshape(tl.arange(0,2*BN),(BN,2))
         rn=tl.sum(rn_pair,1)//4
@@ -353,21 +373,28 @@ if TLE_AVAILABLE:
         gq=tl.load(pp+N-1)
         # Keep a rank-2 parent layout for the decode reductions.
         mi=tl.full((1,),-float("inf"),tl.float32)
+        if PHASE == 2:
+            previous = tl.arange(0, SPLIT_PAD)
+            maxima = tl.load(MAXIMA + row * SPLITS + previous, previous < split, other=-float("inf"))
+            mi = tl.max(maxima[:, None], 0)
+            tile_count = tl.cdiv(N, BN)
+            row_terms = TERMS + row.to(tl.int64) * tile_count * (D + 2)
         li=tl.zeros((1,),tl.float32)
         acc=tl.zeros([D],tl.float32)
         log2e:tl.constexpr=1.4426950408889634
         scale=sm_scale*log2e
         q=tl.load(QDESC+(b*H+h)*D+rd)
-        for start in range(lo,N,BN):
+        for start in range(lo,hi,BN):
             it=(start-lo)//BN
             slot=it%SLOTS
             phase=it//SLOTS
             tle.gpu.barrier_wait(kb[slot],phaseIdx=phase)
             k=tl.load(tl.max_contiguous(tl.multiple_of(tle.gpu.local_ptr(ks.slot(slot)),[1,8]),[1,8]))
-            if start+BN<N:
+            if start+BN<hi:
                 nxt=(it+1)%SLOTS
                 tle.gpu.copy(KDESC,ks.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=kb[nxt])
-                tle.gpu.copy(VDESC,vs.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=vb[nxt])
+                if PHASE != 1:
+                    tle.gpu.copy(VDESC,vs.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=vb[nxt])
             product=tle.gpu.set_layout((q[None,:]*k).to(dtype).to(tl.float32),PV_LAYOUT)
             score=tl.sum(product,1)[:,None]*scale
             # A nonzero masked filler avoids CSE with the D-wide zero accumulator.
@@ -376,16 +403,45 @@ if TLE_AVAILABLE:
             score=tl.fma(gq-gk,log2e,score)
             score=tl.where((start+rn<N)[:,None],score,-float("inf"))
             mnew=tl.maximum(mi,tl.max(score,0))
-            alpha=tl.exp2(mi-mnew)
-            p=tl.exp2(score-mnew[None,:])
-            psum=tl.sum(p,0)
-            tle.gpu.barrier_wait(vb[slot],phaseIdx=phase)
-            v=tl.load(tl.max_contiguous(tl.multiple_of(tle.gpu.local_ptr(vs.slot(slot)),[1,8]),[1,8]))
-            product_v=tle.gpu.set_layout(p*v,PV_LAYOUT)
-            acc=acc*alpha+tl.sum(product_v,0)
-            li=li*alpha+psum
+            if PHASE != 1:
+                alpha=tl.exp2(mi-mnew)
+                p=tl.exp2(score-mnew[None,:])
+                psum=tl.sum(p,0)
+                tle.gpu.barrier_wait(vb[slot],phaseIdx=phase)
+                v=tl.load(tl.max_contiguous(tl.multiple_of(tle.gpu.local_ptr(vs.slot(slot)),[1,8]),[1,8]))
+                product_v=tle.gpu.set_layout(p*v,PV_LAYOUT)
+                weighted_value = tl.sum(product_v, 0)
+                if PHASE == 2:
+                    tile = start // BN
+                    tl.store(row_terms + tile * D + rd, weighted_value)
+                    tl.store(row_terms + tile_count * D + tile, alpha.reshape(()))
+                    tl.store(row_terms + tile_count * (D + 1) + tile, psum.reshape(()))
+                else:
+                    acc=acc*alpha+weighted_value
+                    li=li*alpha+psum
             mi=mnew
-        tl.store(O+(b*H+h)*D+rd,(acc*(1.0/li)).to(dtype))
+        if PHASE == 1:
+            tl.store(MAXIMA + row * SPLITS + split, mi.reshape(()))
+        elif PHASE == 0:
+            tl.store(O+(b*H+h)*D+rd,(acc*(1.0/li)).to(dtype))
+
+@triton.jit
+def _fold_decode_tiles(TERMS, STARTS, OUT, N: tl.constexpr, D: tl.constexpr, BN: tl.constexpr):
+    row = tl.program_id(0)
+    tiles = tl.cdiv(N, BN)
+    terms = TERMS + row.to(tl.int64) * tiles * (D + 2)
+    dims = tl.arange(0, D)
+    numerator = tl.full((D,), 0, tl.float32)
+    denominator = tl.full((), 0, tl.float32)
+    for tile in range(tl.load(STARTS + row) // BN, tiles):
+        value = tl.load(terms + tile * D + dims)
+        alpha = tl.load(terms + tiles * D + tile)
+        weight = tl.load(terms + tiles * (D + 1) + tile)
+        numerator = numerator * alpha + value
+        denominator = denominator * alpha + weight
+    result = numerator * (1.0 / denominator)
+    tl.store(OUT + row * D + dims, result.to(OUT.dtype.element_ty, fp_downcast_rounding="rtne"))
+
 
 # Prefix and boundary launchers
 
@@ -474,7 +530,7 @@ def make_entry(kind,kernel,decode,Descriptor,layout_type=None,config_override=No
     main_launch=LaunchCache(kernel)
     decode_launch=LaunchCache(decode)
     def forgetting_attention(q,k,v,log_fgate,*,head_first=False,seq_start=None,
-                             sm_scale=None,adaptive_threshold=None):
+                             sm_scale=None,adaptive_threshold=None,ordered_decode=False):
         with torch.cuda.device(q.device):
             B,M,H,realD=q.shape
             N,HK=k.shape[1:3]
@@ -496,7 +552,21 @@ def make_entry(kind,kernel,decode,Descriptor,layout_type=None,config_override=No
             key=(q.device.index,q.dtype,B,M,N,H,HK,D,BM,SLOTS,STATIC,MMA_N,type(scale),float(scale))
             args=(qd,kd,vd,prefix,starts,out,scale)
             kwargs.update(SLOTS=SLOTS,M=M,N=N,H=H,HK=HK,D=D,BN=BN,num_warps=4,num_stages=1)
-            (decode_launch if M==1 else main_launch)(key,(H,B,cdiv(M,BM)),args,kwargs,fast)
+            splits = 1
+            if ordered_decode:
+                sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+                splits = min(cdiv(N, BN), cdiv(sms, B * H))
+            if splits > 1:
+                maxima = torch.empty((B * H, splits), device=q.device, dtype=torch.float32)
+                terms = torch.empty((B * H, cdiv(N, BN) * (D + 2)), device=q.device, dtype=torch.float32)
+                split_args = (qd, kd, vd, prefix, starts, out, maxima, terms, scale,
+                              N, H, HK, D, BN, SLOTS)
+                # The last segment's maximum is never consumed by a later segment.
+                _decode_tiles[(H, B, splits - 1)](*split_args, 1, splits, pow2(splits), num_warps=4)
+                _decode_tiles[(H, B, splits)](*split_args, 2, splits, pow2(splits), num_warps=4)
+                _fold_decode_tiles[(B * H,)](terms, starts, out, N, D, BN, num_warps=4)
+            else:
+                (decode_launch if M==1 else main_launch)(key,(H,B,cdiv(M,BM)),args,kwargs,fast)
             return out if D==realD else out[...,:realD].contiguous()
     return forgetting_attention
 
@@ -512,13 +582,17 @@ _tle_forgetting_attention = entry_for() if TLE_AVAILABLE else None
 
 def parallel_forgetting_attn(
     q, k, v, log_fgate, *, head_first=False, seq_start=None,
-    sm_scale=None, adaptive_threshold=None,
+    sm_scale=None, adaptive_threshold=None, ordered_decode=False,
 ):
     """Use compatible TLE on SM90; otherwise use the ordinary Triton kernel.
+
+    ordered_decode=True opts into KV-parallel single-token decode on SM90/TLE.
 
     The fallback adapts grouped heads and dimensions 60/100 without changing
     attention scaling or pruning. Runtime errors from a selected kernel propagate.
     """
+    if ordered_decode and (head_first or q.ndim != 4 or q.shape[1] != 1):
+        raise ValueError("ordered_decode requires one query token in BTHD layout")
     if (
         q.is_cuda
         and is_sm90_device(q.device)
@@ -526,9 +600,11 @@ def parallel_forgetting_attn(
     ):
         return _tle_forgetting_attention(
             q, k, v, log_fgate, head_first=head_first, seq_start=seq_start,
-            sm_scale=sm_scale, adaptive_threshold=adaptive_threshold,
+            sm_scale=sm_scale, adaptive_threshold=adaptive_threshold, ordered_decode=ordered_decode,
         )
 
+    if ordered_decode:
+        raise NotImplementedError("ordered_decode requires SM90 and compatible TLE")
     dimension = q.shape[-1]
     if dimension not in (16, 32, 60, 64, 100, 128):
         raise ValueError("head dimension must be one of 16, 32, 60, 64, 100, 128")
