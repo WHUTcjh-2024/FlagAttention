@@ -239,6 +239,22 @@ def _reuse_case(dtype="bfloat16"):
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("n,d", [(127, 64), (4097, 60), (8193, 128)])
+@torch.inference_mode()
+@pytest.mark.skipif(not CUDA_SM90 or not TLE_AVAILABLE, reason="ordered decode requires SM90/TLE")
+def test_ordered_decode_matches_serial(dtype, n, d):
+    case = dict(B=2, M=1, N=n, HQ=4, H=2, D=d, dtype=dtype)
+    q, k, v, gate = make_inputs(case, seed=41)
+    # Exercise a full history, short retained suffixes, and partially filled tiles.
+    gate[..., ::2] = 0
+    gate[..., 1::2] = -1
+    entry = optimized_entry()
+    expected = entry(q, k, v, gate, adaptive_threshold=-10.0)
+    actual = entry(q, k, v, gate, adaptive_threshold=-10.0, ordered_decode=True)
+    assert_bitwise(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @torch.inference_mode()
 @pytest.mark.skipif(not CUDA_SM90 or not TLE_AVAILABLE, reason="generic ACP implementation contract requires SM90/TLE")
 def test_forgetting_attention_launch_reuse(dtype):
